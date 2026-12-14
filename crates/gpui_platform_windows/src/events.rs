@@ -87,6 +87,19 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        // Windows may have changed the cursor during these (a drag, a resize or menu loop, the
+        // window turned off or on): the next `WM_SETCURSOR` sets ours again.
+        if matches!(
+            msg,
+            WM_CAPTURECHANGED
+                | WM_EXITSIZEMOVE
+                | WM_EXITMENULOOP
+                | WM_ACTIVATE
+                | WM_ENABLE
+                | WM_SHOWWINDOW
+        ) {
+            self.state.cursor_shown.set(None);
+        }
         let handled = match msg {
             // `DefWindowProc` answers `MA_NOACTIVATE` for a left click on `HTCAPTION`.
             // The activation is only triggered when `DefWindowProc` handles the following `WM_NCLBUTTONDOWN`.
@@ -409,6 +422,7 @@ impl WindowsWindowInner {
             return Some(0);
         }
         self.state.hovered.set(false);
+        self.state.cursor_shown.set(None);
         // The next window's `WM_SETCURSOR` picks its own cursor, so we just clear
         // the flag for tight `is_cursor_visible()` semantics.
         self.state.cursor_visible.store(true, Ordering::Relaxed);
@@ -1297,6 +1311,7 @@ impl WindowsWindowInner {
         if had_cursor != self.state.current_cursor.get().is_some() {
             unsafe { SetCursor(self.state.current_cursor.get()) };
         }
+        self.state.cursor_shown.set(None);
 
         Some(0)
     }
@@ -1315,6 +1330,8 @@ impl WindowsWindowInner {
                     | HTBOTTOMRIGHT
             )
         {
+            // `DefWindowProc` sets a resize cursor.
+            self.state.cursor_shown.set(None);
             return None;
         }
         let cursor = if self.state.cursor_visible.load(Ordering::Relaxed) {
@@ -1322,9 +1339,13 @@ impl WindowsWindowInner {
         } else {
             None
         };
-        unsafe {
-            SetCursor(cursor);
-        };
+        // Sent on every mouse move: setting the same cursor again is a system call each time.
+        if self.state.cursor_shown.get() != Some(cursor) {
+            unsafe {
+                SetCursor(cursor);
+            };
+            self.state.cursor_shown.set(Some(cursor));
+        }
         Some(0)
     }
 
@@ -1603,6 +1624,7 @@ impl WindowsWindowInner {
             unsafe {
                 SetCursor(self.state.current_cursor.get());
             }
+            self.state.cursor_shown.set(None);
         }
     }
 

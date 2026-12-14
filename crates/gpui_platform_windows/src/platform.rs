@@ -1030,6 +1030,7 @@ impl Platform for WindowsPlatform {
             };
             if window.state.hovered.get() {
                 unsafe { SetCursor(None) };
+                window.state.cursor_shown.set(None);
                 break;
             }
         }

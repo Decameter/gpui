@@ -82,6 +82,10 @@ pub(crate) struct WindowsWindowState {
 
     pub(crate) click_state: ClickState,
     pub(crate) current_cursor: Cell<Option<HCURSOR>>,
+    /// The cursor this window last set with `SetCursor` while the pointer has stayed over it, so
+    /// `WM_SETCURSOR` (sent on every mouse move) can skip setting it again; `None` when that's
+    /// unknown, because the pointer left or Windows may have changed the cursor since.
+    pub(crate) cursor_shown: Cell<Option<Option<HCURSOR>>>,
     /// Shared with [`WindowsPlatformState::cursor_visible`].
     pub(crate) cursor_visible: Arc<AtomicBool>,
     pub(crate) nc_button_pressed: Cell<Option<u32>>,
@@ -196,6 +200,7 @@ impl WindowsWindowState {
             force_render_pending: Cell::new(false),
             click_state,
             current_cursor: Cell::new(current_cursor),
+            cursor_shown: Cell::new(None),
             cursor_visible,
             nc_button_pressed: Cell::new(nc_button_pressed),
             display: Cell::new(display),
