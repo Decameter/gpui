@@ -27,6 +27,10 @@ const MAX_ATLAS_SIZE: Size<DevicePixels> = Size {
 };
 
 const DEDICATED_TEXTURE_THRESHOLD: i32 = 512;
+/// How many freed dedicated textures are kept to be used again. An image that changes every
+/// frame (a video, a 3D view drawn elsewhere) is a new image each time, as big as before: without
+/// these, every frame created a texture and its view and dropped the last ones.
+const SPARE_TEXTURES: usize = 2;
 const MAX_PACKED_TILES_PER_TEXTURE: u32 = 16_384;
 
 fn is_dedicated_size(size: Size<DevicePixels>) -> bool {
@@ -44,6 +48,16 @@ struct DirectXAtlasTextures {
     monochrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     polychrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     subpixel_textures: AtlasTextureList<DirectXAtlasTexture>,
+    /// Dedicated textures no tile uses any more, newest last, for a new one the same size.
+    spare: Vec<SpareTexture>,
+}
+
+struct SpareTexture {
+    kind: AtlasTextureKind,
+    is_image: bool,
+    size: Size<DevicePixels>,
+    texture: ID3D11Texture2D,
+    view: [Option<ID3D11ShaderResourceView>; 1],
 }
 
 struct DirectXAtlasTexture {
@@ -51,6 +65,7 @@ struct DirectXAtlasTexture {
     dedicated: bool,
     is_image: bool,
     byte_size: usize,
+    size: Size<DevicePixels>,
     bytes_per_pixel: u32,
     allocator: AtlasAllocator,
     texture: ID3D11Texture2D,
@@ -66,6 +81,7 @@ impl DirectXAtlas {
             monochrome_textures: Default::default(),
             polychrome_textures: Default::default(),
             subpixel_textures: Default::default(),
+            spare: Vec::new(),
         });
         let glyphs_invalidated = state.glyphs_invalidated_flag();
         DirectXAtlas {
@@ -98,6 +114,7 @@ impl DirectXAtlas {
             textures.monochrome_textures = AtlasTextureList::default();
             textures.polychrome_textures = AtlasTextureList::default();
             textures.subpixel_textures = AtlasTextureList::default();
+            textures.spare.clear();
         });
     }
 }
@@ -166,6 +183,18 @@ impl AtlasBackend for DirectXAtlasTextures {
             texture.decrement_ref_count();
             if texture.is_unreferenced() {
                 textures.free_list.push(texture.id.index as usize);
+                if texture.dedicated {
+                    if self.spare.len() == SPARE_TEXTURES {
+                        self.spare.remove(0);
+                    }
+                    self.spare.push(SpareTexture {
+                        kind: id.kind,
+                        is_image: texture.is_image,
+                        size: texture.size,
+                        texture: texture.texture,
+                        view: texture.view,
+                    });
+                }
             } else {
                 *texture_slot = Some(texture);
             }
@@ -261,15 +290,36 @@ impl DirectXAtlasTextures {
             CPUAccessFlags: 0,
             MiscFlags: 0,
         };
-        let mut texture: Option<ID3D11Texture2D> = None;
-        unsafe {
-            // This only returns None if the device is lost, which we will recreate later.
-            // So it's ok to return None here.
-            self.device
-                .CreateTexture2D(&texture_desc, None, Some(&mut texture))
-                .ok()?;
-        }
-        let texture = texture.unwrap();
+        let spare = dedicated
+            .then(|| {
+                self.spare.iter().rposition(|spare| {
+                    spare.kind == kind && spare.is_image == is_image && spare.size == size
+                })
+            })
+            .flatten()
+            .map(|index| self.spare.remove(index));
+        let (texture, view) = match spare {
+            Some(spare) => (spare.texture, spare.view),
+            None => {
+                let mut texture: Option<ID3D11Texture2D> = None;
+                unsafe {
+                    // This only returns None if the device is lost, which we will recreate later.
+                    // So it's ok to return None here.
+                    self.device
+                        .CreateTexture2D(&texture_desc, None, Some(&mut texture))
+                        .ok()?;
+                }
+                let texture = texture.unwrap();
+                let view = unsafe {
+                    let mut view = None;
+                    self.device
+                        .CreateShaderResourceView(&texture, None, Some(&mut view))
+                        .ok()?;
+                    [view]
+                };
+                (texture, view)
+            }
+        };
 
         let texture_list = match kind {
             AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
@@ -277,13 +327,6 @@ impl DirectXAtlasTextures {
             AtlasTextureKind::Subpixel => &mut self.subpixel_textures,
         };
         let index = texture_list.free_list.pop();
-        let view = unsafe {
-            let mut view = None;
-            self.device
-                .CreateShaderResourceView(&texture, None, Some(&mut view))
-                .ok()?;
-            [view]
-        };
         let byte_size = (size.width.0 as usize)
             .saturating_mul(size.height.0 as usize)
             .saturating_mul(bytes_per_pixel as usize);
@@ -295,6 +338,7 @@ impl DirectXAtlasTextures {
             dedicated,
             is_image,
             byte_size,
+            size,
             bytes_per_pixel,
             allocator: AtlasAllocator::new(device_size_to_etagere(size)),
             texture,
