@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const SHADER_MODULES: [&str; 8] = [
+const SHADER_MODULES: [&str; 11] = [
     "quad",
     "opaque_quad",
     "shadow",
@@ -14,6 +14,9 @@ const SHADER_MODULES: [&str; 8] = [
     "monochrome_sprite",
     "subpixel_sprite",
     "polychrome_sprite",
+    "blur_downsample",
+    "blur_upsample",
+    "backdrop_blur",
 ];
 
 /// Pairs of (entry point suffix, compiled file suffix).
@@ -26,9 +29,10 @@ fn shader_object_name(module: &str, file_suffix: &str) -> String {
 /// Builds that target Windows embed precompiled HLSL shaders.
 ///
 /// On Windows they are compiled with `fxc.exe`. Other hosts (e.g. cross-compiling
-/// with `cargo-xwin`) have no `fxc.exe`, so set `GPUI_SHADERS_DIR` to a directory
-/// containing the `.cso` files from gpui_renderer_d3d11's `OUT_DIR` in a Windows build with
-/// the same HLSL sources.
+/// with `cargo-xwin`) have no `fxc.exe`, so either set `GPUI_FXC_PATH` to a program that
+/// runs it with the same arguments (a script calling Wine, say), or set `GPUI_SHADERS_DIR`
+/// to a directory containing the `.cso` files from gpui_renderer_d3d11's `OUT_DIR` in a
+/// Windows build with the same HLSL sources.
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/shaders.hlsl");
@@ -49,12 +53,18 @@ fn main() {
         shader_compilation::compile_shaders(&out_dir, debug_assertions);
 
         #[cfg(not(windows))]
-        if debug_assertions {
+        if let Some(fxc_path) = env::var_os("GPUI_FXC_PATH") {
+            shader_compilation::compile_shaders_with(
+                &PathBuf::from(fxc_path),
+                &out_dir,
+                debug_assertions,
+            );
+        } else if debug_assertions {
             write_placeholder_shaders(&out_dir);
         } else {
             panic!(
                 "Release builds for Windows compile shaders with fxc.exe, which only runs on Windows. \
-                 Set GPUI_SHADERS_DIR to a directory containing the .cso files from gpui_renderer_d3d11's \
+                 Set GPUI_FXC_PATH to a program that runs it with the same arguments, or GPUI_SHADERS_DIR to a directory containing the .cso files from gpui_renderer_d3d11's \
                  OUT_DIR in a Windows build."
             );
         }
@@ -90,17 +100,21 @@ fn write_placeholder_shaders(out_dir: &Path) {
     }
 }
 
-#[cfg(windows)]
 mod shader_compilation {
     use std::{
         path::{Path, PathBuf},
         process::{self, Command},
     };
 
+    #[cfg(windows)]
     pub(super) fn compile_shaders(out_dir: &Path, debug_assertions: bool) {
+        compile_shaders_with(&find_fxc_compiler(), out_dir, debug_assertions);
+    }
+
+    /// Compiles every shader with `fxc_path`, which is fxc.exe or runs it.
+    pub(super) fn compile_shaders_with(fxc_path: &Path, out_dir: &Path, debug_assertions: bool) {
         let shader_path =
             PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("src/shaders.hlsl");
-        let fxc_path = find_fxc_compiler();
 
         let optimization_flags: &[&str] = if debug_assertions {
             &["/Od", "/Zi"]
@@ -113,7 +127,7 @@ mod shader_compilation {
                 let entry_point = format!("{module}_{entry_point_suffix}");
                 let profile = format!("{file_suffix}_4_1");
                 let output_path = out_dir.join(super::shader_object_name(module, file_suffix));
-                let output = Command::new(&fxc_path)
+                let output = Command::new(fxc_path)
                     .args(["/nologo", "/T", &profile, "/E", &entry_point, "/Fo"])
                     .arg(&output_path)
                     .args(optimization_flags)
@@ -139,6 +153,7 @@ mod shader_compilation {
     }
 
     /// You can set the `GPUI_FXC_PATH` environment variable to specify the path to the fxc.exe compiler.
+    #[cfg(windows)]
     fn find_fxc_compiler() -> PathBuf {
         if let Ok(path) = std::env::var("GPUI_FXC_PATH")
             && Path::new(&path).exists()
