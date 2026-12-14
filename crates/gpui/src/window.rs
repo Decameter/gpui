@@ -8,7 +8,7 @@ use crate::subscription::SingleSubscriberSet;
 use crate::taffy::TaffyLayoutEngine;
 use crate::{
     Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
-    AsyncWindowContext, AtlasKey, AtlasTextureId, AtlasTile, AvailableSpace, Background,
+    AsyncWindowContext, AtlasKey, AtlasTextureId, AtlasTile, AvailableSpace, BackdropBlur, Background,
     BorderStyle, Bounds, BoxShadow, Capslock, Context, Corners, CursorHideMode, CursorStyle,
     Decorations, DevicePixels, DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId,
     Edges, Effect, Entity, EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId,
@@ -5436,6 +5436,33 @@ impl Window {
         let result = f(self);
         self.next_frame.scene.pop_layer();
         result
+    }
+
+    /// Blurs what's already drawn under `bounds` (inside `corner_radii`) by `blur_radius`, a
+    /// standard deviation, as CSS's `backdrop-filter: blur()`. Paint it before the element's
+    /// background, which then tints the blur.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_backdrop_blur(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        blur_radius: Pixels,
+    ) {
+        self.invalidator.debug_assert_paint();
+        if blur_radius <= px(0.) {
+            return;
+        }
+        let scale_factor = self.scale_factor();
+        let content_mask = self.snapped_content_mask();
+        self.next_frame.scene.insert_primitive(BackdropBlur {
+            order: 0,
+            blur_radius: blur_radius.scale(scale_factor),
+            bounds: self.cover_bounds(bounds),
+            content_mask,
+            corner_radii: corner_radii.scale(scale_factor),
+            opacity: self.element_opacity(),
+        });
     }
 
     /// Paint the drop (non-inset) shadows from `shadows` into the scene at the current

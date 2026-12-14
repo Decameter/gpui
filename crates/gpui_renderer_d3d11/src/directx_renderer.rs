@@ -9,7 +9,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui::{
-    AtlasTextureId, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface, PaintedPath, PathCurve,
+    AtlasTextureId, BackdropBlur, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface, PaintedPath, PathCurve,
     PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow,
     Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
 };
@@ -24,7 +24,10 @@ use windows::{
     Win32::{
         Foundation::HWND,
         Graphics::{
-            Direct3D::{D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP},
+            Direct3D::{
+                D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+            },
             Direct3D11::{
                 D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_DEPTH_STENCIL, D3D11_BIND_RENDER_TARGET,
                 D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA,
@@ -108,6 +111,8 @@ pub struct D3D11Renderer {
     direct_composition: Option<DirectComposition>,
     font_rendering_params: FontRenderingParams,
     invalidate_devices: Arc<AtomicBool>,
+    /// Textures for backdrop blurs, made at the target's size the first time one is drawn.
+    blur_targets: Option<BlurTargets>,
 
     width: u32,
     height: u32,
@@ -155,6 +160,7 @@ struct DirectXRenderPipelines {
     mono_sprites: PipelineState<MonochromeSprite>,
     subpixel_sprites: PipelineState<SubpixelSprite>,
     poly_sprites: PipelineState<PolychromeSprite>,
+    blur: BlurPipelines,
 }
 
 struct DirectXGlobalElements {
@@ -280,6 +286,7 @@ impl D3D11Renderer {
             direct_composition,
             font_rendering_params,
             invalidate_devices,
+            blur_targets: None,
             width: 1,
             height: 1,
             skip_draws: false,
@@ -321,7 +328,12 @@ impl D3D11Renderer {
         self.resources.as_ref()?.render_target.clone()
     }
 
-    fn pre_draw(&self, clear_color: &[f32; 4], depth_scale: f32) -> Result<()> {
+    fn pre_draw(
+        &self,
+        clear_color: &[f32; 4],
+        depth_scale: f32,
+        opaque_quad_limit: u32,
+    ) -> Result<()> {
         let resources = self.resources.as_ref().expect("resources missing");
         let device_context = &self
             .devices
@@ -344,7 +356,8 @@ impl D3D11Renderer {
                 subpixel_enhanced_contrast,
                 is_bgr: is_bgr as u32,
                 depth_scale,
-                _pad: [0; 2],
+                opaque_quad_limit,
+                _pad: 0,
             }],
         )?;
         unsafe {
@@ -429,6 +442,7 @@ impl D3D11Renderer {
             }
 
             self.direct_composition.take();
+            self.blur_targets.take();
             self.devices.take();
         }
 
@@ -484,7 +498,13 @@ impl D3D11Renderer {
     /// instead), so the two cannot drift.
     pub(crate) fn render(&mut self, scene: &Scene, clear_color: [f32; 4]) -> Result<()> {
         let depth_scale = quad_depth_scale(scene.quads.len());
-        self.pre_draw(&clear_color, depth_scale)?;
+        // The opaque pass draws before everything else, so it only takes quads that come
+        // before the first backdrop blur: the blur must not see what's drawn over it.
+        let opaque_quad_limit = match scene.backdrop_blurs.first() {
+            Some(blur) => scene.quads.partition_point(|quad| quad.order < blur.order),
+            None => scene.quads.len(),
+        };
+        self.pre_draw(&clear_color, depth_scale, opaque_quad_limit as u32)?;
         self.upload_scene_buffers(scene)?;
 
         let annotation = self
@@ -493,14 +513,14 @@ impl D3D11Renderer {
             .and_then(|devices| devices.annotation.clone())
             .filter(|annotation| unsafe { annotation.GetStatus().as_bool() });
 
-        if !scene.quads.is_empty() {
+        if opaque_quad_limit > 0 {
             let _annotation = annotation.as_ref().map(|annotation| {
                 Annotation::new(
                     annotation,
-                    HSTRING::from(format!("opaque quads ({})", scene.quads.len())),
+                    HSTRING::from(format!("opaque quads ({opaque_quad_limit})")),
                 )
             });
-            self.draw_opaque_quads(scene.quads.len())?;
+            self.draw_opaque_quads(opaque_quad_limit)?;
         }
 
         let mut quad_cursor: u32 = 0;
@@ -520,6 +540,10 @@ impl D3D11Renderer {
             }
 
             match batch {
+                PrimitiveBatch::BackdropBlurs(range) => {
+                    let depth = quad_depth(quad_cursor, depth_scale);
+                    self.draw_backdrop_blurs(&scene.backdrop_blurs, range, depth)
+                }
                 PrimitiveBatch::Shadows(range) => self.draw_shadows(range.start, range.len()),
                 PrimitiveBatch::Quads(range) => {
                     quad_cursor += range.len() as u32;
@@ -737,6 +761,14 @@ impl D3D11Renderer {
     fn upload_scene_buffers(&mut self, scene: &Scene) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
 
+        if !scene.backdrop_blurs.is_empty() {
+            self.pipelines.blur.composite.update_buffer(
+                &devices.device,
+                &devices.device_context,
+                &scene.backdrop_blurs,
+            )?;
+        }
+
         if !scene.shadows.is_empty() {
             self.pipelines.shadow_pipeline.update_buffer(
                 &devices.device,
@@ -819,6 +851,110 @@ impl D3D11Renderer {
         }
 
         Ok(())
+    }
+
+    /// Blurs what's drawn so far under each of `blurs[range]`: copies the frame, halves it a
+    /// few times, doubles it back (a dual Kawase blur), and draws the last doubling into each
+    /// blur's bounds at `depth`. The halvings needed grow with the blur's radius.
+    fn draw_backdrop_blurs(
+        &mut self,
+        blurs: &[BackdropBlur],
+        range: Range<usize>,
+        depth: f32,
+    ) -> Result<()> {
+        let Some(first) = blurs.get(range.start) else {
+            return Ok(());
+        };
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let resources = self.resources.as_ref().context("resources missing")?;
+        let (width, height) = (
+            resources.viewport.Width as u32,
+            resources.viewport.Height as u32,
+        );
+        if self
+            .blur_targets
+            .as_ref()
+            .is_none_or(|targets| targets.width != width || targets.height != height)
+        {
+            self.blur_targets = Some(BlurTargets::new(&devices.device, width, height)?);
+        }
+        let targets = self.blur_targets.as_ref().context("blur targets missing")?;
+        let blur = &self.pipelines.blur;
+        let context = &devices.device_context;
+        let render_target = resources
+            .render_target
+            .as_ref()
+            .context("missing render target")?;
+        let params = blur.params.as_ref().context("blur params missing")?;
+
+        let sigma = first.blur_radius.0.max(1.0);
+        let passes = ((sigma.log2().floor() as i32) - 1).clamp(1, BLUR_LEVELS as i32) as usize;
+        let offset = (sigma / (1u32 << (passes + 1)) as f32).clamp(1.0, 4.0);
+        let half_texel = |width: u32, height: u32| BlurParams {
+            half_texel: [0.5 / width as f32 * offset, 0.5 / height as f32 * offset],
+            _pad: [0.0; 2],
+        };
+        let unbound: [Option<ID3D11ShaderResourceView>; 1] = [None];
+
+        unsafe {
+            context.CopyResource(&targets.backdrop, render_target);
+            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.PSSetSamplers(0, Some(slice::from_ref(&blur.sampler)));
+            context.PSSetConstantBuffers(2, Some(slice::from_ref(&blur.params)));
+            context.OMSetBlendState(&blur.overwrite, None, 0xFFFFFFFF);
+
+            // Halve it.
+            context.VSSetShader(&blur.downsample_vertex, None);
+            context.PSSetShader(&blur.downsample_fragment, None);
+            let mut source = (&targets.backdrop_view, width, height);
+            for level in &targets.levels[..passes] {
+                context.PSSetShaderResources(0, Some(&unbound));
+                context.OMSetRenderTargets(Some(slice::from_ref(&level.target)), None);
+                context.RSSetViewports(Some(&[level.viewport()]));
+                update_buffer(context, params, &[half_texel(source.1, source.2)])?;
+                context.PSSetShaderResources(0, Some(slice::from_ref(source.0)));
+                context.Draw(3, 0);
+                source = (&level.view, level.width, level.height);
+            }
+
+            // Double it back, up to the largest level.
+            context.VSSetShader(&blur.upsample_vertex, None);
+            context.PSSetShader(&blur.upsample_fragment, None);
+            for index in (0..passes - 1).rev() {
+                let (level, from) = (&targets.levels[index], &targets.levels[index + 1]);
+                context.PSSetShaderResources(0, Some(&unbound));
+                context.OMSetRenderTargets(Some(slice::from_ref(&level.target)), None);
+                context.RSSetViewports(Some(&[level.viewport()]));
+                update_buffer(context, params, &[half_texel(from.width, from.height)])?;
+                context.PSSetShaderResources(0, Some(slice::from_ref(&from.view)));
+                context.Draw(3, 0);
+            }
+
+            // The last doubling, into each blur's bounds on the frame.
+            let largest = &targets.levels[0];
+            context.PSSetShaderResources(0, Some(&unbound));
+            context.OMSetRenderTargets(
+                Some(slice::from_ref(&resources.render_target_view)),
+                resources.depth_stencil_view.as_ref(),
+            );
+            context.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                MinDepth: depth,
+                MaxDepth: depth,
+                ..resources.viewport
+            }]));
+            update_buffer(context, params, &[half_texel(largest.width, largest.height)])?;
+        }
+        blur.composite.draw_range_with_texture(
+            context,
+            slice::from_ref(&largest_view(targets)),
+            self.globals
+                .batch_params_buffer
+                .as_ref()
+                .context("batch params buffer missing")?,
+            slice::from_ref(&blur.sampler),
+            range.start as u32,
+            range.len() as u32,
+        )
     }
 
     fn draw_shadows(&mut self, start: usize, len: usize) -> Result<()> {
@@ -1138,6 +1274,7 @@ impl DirectXRenderPipelines {
             create_blend_state(device)?,
         )?;
         let opaque_quad_pipeline = OpaqueQuadPipeline::new(device)?;
+        let blur = BlurPipelines::new(device)?;
 
         Ok(Self {
             shadow_pipeline,
@@ -1150,6 +1287,7 @@ impl DirectXRenderPipelines {
             mono_sprites,
             subpixel_sprites,
             poly_sprites,
+            blur,
         })
     }
 }
@@ -1217,7 +1355,8 @@ struct GlobalParams {
     subpixel_enhanced_contrast: f32,
     is_bgr: u32,
     depth_scale: f32,
-    _pad: [u32; 2],
+    opaque_quad_limit: u32,
+    _pad: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1388,6 +1527,173 @@ impl<T> PipelineState<T> {
             self.instances.label
         );
         Ok(())
+    }
+}
+
+/// How many times a backdrop blur may halve the frame, which bounds its radius.
+const BLUR_LEVELS: usize = 5;
+
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+struct BlurParams {
+    half_texel: [f32; 2],
+    _pad: [f32; 2],
+}
+
+/// Shaders and state for backdrop blurs.
+struct BlurPipelines {
+    downsample_vertex: ID3D11VertexShader,
+    downsample_fragment: ID3D11PixelShader,
+    upsample_vertex: ID3D11VertexShader,
+    upsample_fragment: ID3D11PixelShader,
+    composite: PipelineState<BackdropBlur>,
+    params: Option<ID3D11Buffer>,
+    /// Linear, clamped to the edge, so a blur near the window's edge doesn't wrap around.
+    sampler: Option<ID3D11SamplerState>,
+    /// The halving and doubling passes write their result as is.
+    overwrite: ID3D11BlendState,
+}
+
+impl BlurPipelines {
+    fn new(device: &ID3D11Device) -> Result<Self> {
+        let shaders = |module| -> Result<(ID3D11VertexShader, ID3D11PixelShader)> {
+            Ok((
+                create_vertex_shader(device, shader_bytes(module, ShaderStage::Vertex)?)?,
+                create_fragment_shader(device, shader_bytes(module, ShaderStage::Fragment)?)?,
+            ))
+        };
+        let (downsample_vertex, downsample_fragment) = shaders(ShaderModule::BlurDownsample)?;
+        let (upsample_vertex, upsample_fragment) = shaders(ShaderModule::BlurUpsample)?;
+        let composite = PipelineState::new(
+            device,
+            "backdrop_blur_pipeline",
+            ShaderModule::BackdropBlur,
+            4,
+            create_premultiplied_blend_state(device)?,
+        )?;
+        let params = create_constant_buffer::<BlurParams>(device)?;
+        let sampler = unsafe {
+            let desc = D3D11_SAMPLER_DESC {
+                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                MipLODBias: 0.0,
+                MaxAnisotropy: 1,
+                ComparisonFunc: D3D11_COMPARISON_ALWAYS,
+                BorderColor: [0.0; 4],
+                MinLOD: 0.0,
+                MaxLOD: D3D11_FLOAT32_MAX,
+            };
+            let mut output = None;
+            device.CreateSamplerState(&desc, Some(&mut output))?;
+            output
+        };
+        Ok(Self {
+            downsample_vertex,
+            downsample_fragment,
+            upsample_vertex,
+            upsample_fragment,
+            composite,
+            params,
+            sampler,
+            overwrite: create_opaque_blend_state(device)?,
+        })
+    }
+}
+
+/// One of the halved copies a blur draws into.
+struct BlurLevel {
+    width: u32,
+    height: u32,
+    _texture: ID3D11Texture2D,
+    target: Option<ID3D11RenderTargetView>,
+    view: Option<ID3D11ShaderResourceView>,
+}
+
+impl BlurLevel {
+    fn viewport(&self) -> D3D11_VIEWPORT {
+        D3D11_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: self.width as f32,
+            Height: self.height as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        }
+    }
+}
+
+/// The copy of the frame a blur reads, and its halvings, for one target size.
+struct BlurTargets {
+    width: u32,
+    height: u32,
+    backdrop: ID3D11Texture2D,
+    backdrop_view: Option<ID3D11ShaderResourceView>,
+    levels: Vec<BlurLevel>,
+}
+
+fn largest_view(targets: &BlurTargets) -> Option<ID3D11ShaderResourceView> {
+    targets.levels[0].view.clone()
+}
+
+impl BlurTargets {
+    fn new(device: &ID3D11Device, width: u32, height: u32) -> Result<Self> {
+        let texture = |width: u32, height: u32, render_target: bool| -> Result<ID3D11Texture2D> {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: RENDER_TARGET_FORMAT,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: if render_target {
+                    (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32
+                } else {
+                    D3D11_BIND_SHADER_RESOURCE.0 as u32
+                },
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut output = None;
+            unsafe { device.CreateTexture2D(&desc, None, Some(&mut output))? };
+            output.context("creating a blur texture")
+        };
+        let view = |texture: &ID3D11Texture2D| -> Result<Option<ID3D11ShaderResourceView>> {
+            let mut view = None;
+            unsafe { device.CreateShaderResourceView(texture, None, Some(&mut view))? };
+            Ok(view)
+        };
+
+        let backdrop = texture(width, height, false)?;
+        let backdrop_view = view(&backdrop)?;
+        let mut levels = Vec::with_capacity(BLUR_LEVELS);
+        let (mut level_width, mut level_height) = (width, height);
+        for _ in 0..BLUR_LEVELS {
+            level_width = level_width.div_ceil(2).max(1);
+            level_height = level_height.div_ceil(2).max(1);
+            let level = texture(level_width, level_height, true)?;
+            let mut target = None;
+            unsafe { device.CreateRenderTargetView(&level, None, Some(&mut target))? };
+            levels.push(BlurLevel {
+                width: level_width,
+                height: level_height,
+                view: view(&level)?,
+                target,
+                _texture: level,
+            });
+        }
+        Ok(Self {
+            width,
+            height,
+            backdrop,
+            backdrop_view,
+            levels,
+        })
     }
 }
 
@@ -1705,6 +2011,24 @@ fn create_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
     }
 }
 
+/// Blends a color that's already multiplied by its alpha.
+fn create_premultiplied_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
+    let mut desc = D3D11_BLEND_DESC::default();
+    desc.RenderTarget[0].BlendEnable = true.into();
+    desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    desc.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+    desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+    desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+    desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
+    unsafe {
+        let mut state = None;
+        device.CreateBlendState(&desc, Some(&mut state))?;
+        state.context("creating the premultiplied blend state")
+    }
+}
+
 #[inline]
 fn create_opaque_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
     let mut desc = D3D11_BLEND_DESC::default();
@@ -1916,6 +2240,9 @@ pub(crate) mod shader_resources {
         MonochromeSprite,
         SubpixelSprite,
         PolychromeSprite,
+        BlurDownsample,
+        BlurUpsample,
+        BackdropBlur,
     }
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -1959,6 +2286,24 @@ pub(crate) mod shader_resources {
             }
             (ShaderModule::PolychromeSprite, ShaderStage::Fragment) => {
                 compiled_shader!("polychrome_sprite_ps")
+            }
+            (ShaderModule::BlurDownsample, ShaderStage::Vertex) => {
+                compiled_shader!("blur_downsample_vs")
+            }
+            (ShaderModule::BlurDownsample, ShaderStage::Fragment) => {
+                compiled_shader!("blur_downsample_ps")
+            }
+            (ShaderModule::BlurUpsample, ShaderStage::Vertex) => {
+                compiled_shader!("blur_upsample_vs")
+            }
+            (ShaderModule::BlurUpsample, ShaderStage::Fragment) => {
+                compiled_shader!("blur_upsample_ps")
+            }
+            (ShaderModule::BackdropBlur, ShaderStage::Vertex) => {
+                compiled_shader!("backdrop_blur_vs")
+            }
+            (ShaderModule::BackdropBlur, ShaderStage::Fragment) => {
+                compiled_shader!("backdrop_blur_ps")
             }
         };
         // The build script emits empty placeholders when it cannot run fxc.exe.

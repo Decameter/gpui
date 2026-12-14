@@ -5,7 +5,10 @@ cbuffer GlobalParams: register(b0) {
     float subpixel_enhanced_contrast;
     uint is_bgr;
     float depth_scale;
-    uint2 global_pad;
+    // Quads at or past this index are drawn by the quad pass even when opaque: a backdrop
+    // blur comes before them, and the opaque pass would draw them before the blur reads.
+    uint opaque_quad_limit;
+    uint global_pad;
 };
 
 cbuffer BatchParams: register(b1) {
@@ -519,8 +522,9 @@ struct QuadFragmentInput {
 };
 
 // Opaque rectangles are drawn by the opaque pass instead of the quad pass.
-bool is_opaque_rectangle(Quad quad) {
-    return quad.background.tag == 0u
+bool is_opaque_rectangle(Quad quad, uint quad_id) {
+    return quad_id < opaque_quad_limit
+        && quad.background.tag == 0u
         && quad.background.solid.a >= 1.0
         && !has_rounded_corners(quad.corner_radii)
         && !has_border(quad.border_widths);
@@ -532,7 +536,7 @@ QuadFragmentInput quad_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_
     uint quad_id = batch_start_index + instance_id;
     Quad quad = quads[quad_id];
 
-    if (is_opaque_rectangle(quad)) {
+    if (is_opaque_rectangle(quad, quad_id)) {
         QuadFragmentInput culled = (QuadFragmentInput)0;
         culled.position = CULLED_POSITION;
         return culled;
@@ -849,7 +853,7 @@ OpaqueQuadFragmentInput opaque_quad_vertex(uint vertex_id: SV_VertexID, uint ins
     Quad quad = quads[quad_id];
 
     OpaqueQuadFragmentInput output;
-    if (!is_opaque_rectangle(quad)) {
+    if (!is_opaque_rectangle(quad, quad_id)) {
         output.position = CULLED_POSITION;
         output.color = float4(0.0, 0.0, 0.0, 0.0);
         return output;
@@ -1440,4 +1444,108 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
     float distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
     color.a *= input.opacity * saturate(0.5 - distance);
     return color;
+}
+
+/*
+**
+**              Backdrop blur
+**
+*/
+
+// A dual Kawase blur: what's drawn so far is copied, halved a few times with a 5-tap filter,
+// then doubled back with an 8-tap one. The last doubling is drawn straight into the element's
+// bounds, inside its rounded corners and content mask.
+
+cbuffer BlurParams: register(b2) {
+    // Half a texel of the texture being read, times the pass's offset.
+    float2 blur_half_texel;
+    float2 blur_pad;
+};
+
+struct BlurPassOutput {
+    float4 position: SV_Position;
+    float2 uv: TEXCOORD0;
+};
+
+// One triangle that covers the whole target.
+BlurPassOutput blur_pass(uint vertex_id) {
+    float2 uv = float2((vertex_id << 1) & 2, vertex_id & 2);
+    BlurPassOutput output;
+    output.position = float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+    output.uv = uv;
+    return output;
+}
+
+float4 kawase_down(float2 uv, float2 hp) {
+    float4 sum = t_sprite.Sample(s_sprite, uv) * 4.0;
+    sum += t_sprite.Sample(s_sprite, uv - hp);
+    sum += t_sprite.Sample(s_sprite, uv + hp);
+    sum += t_sprite.Sample(s_sprite, uv + float2(hp.x, -hp.y));
+    sum += t_sprite.Sample(s_sprite, uv - float2(hp.x, -hp.y));
+    return sum / 8.0;
+}
+
+float4 kawase_up(float2 uv, float2 hp) {
+    float4 sum = t_sprite.Sample(s_sprite, uv + float2(-hp.x * 2.0, 0.0));
+    sum += t_sprite.Sample(s_sprite, uv + float2(-hp.x, hp.y)) * 2.0;
+    sum += t_sprite.Sample(s_sprite, uv + float2(0.0, hp.y * 2.0));
+    sum += t_sprite.Sample(s_sprite, uv + float2(hp.x, hp.y)) * 2.0;
+    sum += t_sprite.Sample(s_sprite, uv + float2(hp.x * 2.0, 0.0));
+    sum += t_sprite.Sample(s_sprite, uv + float2(hp.x, -hp.y)) * 2.0;
+    sum += t_sprite.Sample(s_sprite, uv + float2(0.0, -hp.y * 2.0));
+    sum += t_sprite.Sample(s_sprite, uv + float2(-hp.x, -hp.y)) * 2.0;
+    return sum / 12.0;
+}
+
+BlurPassOutput blur_downsample_vertex(uint vertex_id: SV_VertexID) {
+    return blur_pass(vertex_id);
+}
+
+float4 blur_downsample_fragment(BlurPassOutput input): SV_Target {
+    return kawase_down(input.uv, blur_half_texel);
+}
+
+BlurPassOutput blur_upsample_vertex(uint vertex_id: SV_VertexID) {
+    return blur_pass(vertex_id);
+}
+
+float4 blur_upsample_fragment(BlurPassOutput input): SV_Target {
+    return kawase_up(input.uv, blur_half_texel);
+}
+
+struct BackdropBlur {
+    uint order;
+    float blur_radius;
+    Bounds bounds;
+    Bounds content_mask;
+    Corners corner_radii;
+    float opacity;
+};
+
+struct BackdropBlurFragmentInput {
+    nointerpolation uint blur_id: TEXCOORD0;
+    float4 position: SV_Position;
+};
+
+StructuredBuffer<BackdropBlur> backdrop_blurs: register(t1);
+
+BackdropBlurFragmentInput backdrop_blur_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
+    uint blur_id = batch_start_index + instance_id;
+    BackdropBlur blur = backdrop_blurs[blur_id];
+    float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    ClippedVertex vertex = clip_to_mask(unit_vertex, blur.bounds, blur.content_mask);
+
+    BackdropBlurFragmentInput output;
+    output.blur_id = blur_id;
+    output.position = to_device_position_impl(vertex.position);
+    return output;
+}
+
+float4 backdrop_blur_fragment(BackdropBlurFragmentInput input): SV_Target {
+    BackdropBlur blur = backdrop_blurs[input.blur_id];
+    float2 pt = input.position.xy;
+    float coverage = saturate(0.5 - quad_sdf(pt, blur.bounds, blur.corner_radii));
+    float4 color = kawase_up(pt / global_viewport_size, blur_half_texel);
+    // Premultiplied, so it blends over what's there by its coverage.
+    return color * (coverage * blur.opacity);
 }
